@@ -1,0 +1,130 @@
+- name: Read the target's SSH_CONNECTION
+  ansible.builtin.command: printenv SSH_CONNECTION
+  become: false
+  check_mode: false
+  register: immich_firewall_ssh
+  changed_when: false
+  failed_when: immich_firewall_ssh.rc not in [0, 1]
+
+- name: Require the server-side SSH port before changing the firewall
+  ansible.builtin.assert:
+    that:
+      - immich_firewall_ssh_fields | length == 4
+      - immich_firewall_ssh_fields[3] is regex('[0-9]{1,5}', match_type='fullmatch')
+      - 1 <= (immich_firewall_ssh_fields[3] | int) <= 65535
+    fail_msg: >-
+      Could not determine the server-side SSH port from the target's SSH_CONNECTION.
+      Run this play over SSH to manage the firewall.
+    quiet: true
+  vars:
+    immich_firewall_ssh_fields: "{{ immich_firewall_ssh.stdout.split() }}"
+
+- name: Require a list of additional firewall TCP ports
+  ansible.builtin.assert:
+    that:
+      - firewall_tcp_ports is sequence
+      - firewall_tcp_ports is not string
+      - firewall_tcp_ports is not mapping
+    fail_msg: firewall_tcp_ports must be a list of TCP ports.
+    quiet: true
+
+- name: Validate the additional firewall TCP ports
+  ansible.builtin.assert:
+    that:
+      - item | string is regex('[0-9]{1,5}', match_type='fullmatch')
+      - 1 <= (item | int) <= 65535
+    fail_msg: Each firewall_tcp_ports entry must be a TCP port from 1 to 65535.
+    quiet: true
+  loop: "{{ firewall_tcp_ports }}"
+
+- name: Determine the service ports to open
+  ansible.builtin.set_fact:
+    immich_firewall_service_ports: >-
+      {{ (([] if immich_loopback_only | bool else [immich_port]) + (firewall_tcp_ports | list))
+         | map('int') | unique | list }}
+
+- name: Render the scoped firewall rules
+  ansible.builtin.set_fact:
+    immich_firewall_rules: "{{ lookup('ansible.builtin.template', 'nftables.conf.j2') }}"
+  vars:
+    immich_firewall_allowed_ports: >-
+      {{ ([immich_firewall_ssh.stdout.split() | last | int] + immich_firewall_service_ports)
+         | unique | sort }}
+
+- name: Inspect the persisted firewall rules
+  ansible.builtin.stat:
+    path: /etc/primer-immich.nft
+    get_attributes: false
+    get_mime: false
+  register: immich_firewall_persisted
+
+- name: Check if the unchanged Immich firewall table is loaded
+  ansible.builtin.command: /usr/sbin/nft list table inet primer_immich
+  register: immich_firewall_table
+  changed_when: false
+  failed_when: false
+  when: immich_firewall_persisted.stat.checksum | default('') == immich_firewall_rules | hash('sha1')
+
+- name: Apply the new or missing Immich firewall table
+  when: immich_firewall_table.rc | default(1) != 0
+  block:
+    - name: Validate the firewall transaction without applying it
+      ansible.builtin.command:
+        argv: [/usr/sbin/nft, --check, --file, "-"]
+        stdin: "{{ immich_firewall_rules }}"
+      changed_when: false
+
+    - name: Apply the firewall transaction atomically
+      ansible.builtin.command:
+        argv: [/usr/sbin/nft, --file, "-"]
+        stdin: "{{ immich_firewall_rules }}"
+      changed_when: true
+
+- name: Persist the accepted Immich firewall rules
+  ansible.builtin.copy:
+    content: "{{ immich_firewall_rules }}"
+    dest: /etc/primer-immich.nft
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the Immich firewall boot service
+  ansible.builtin.template:
+    src: primer-immich-firewall.service.j2
+    dest: /etc/systemd/system/primer-immich-firewall.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: immich_firewall_unit
+
+- name: Enable the Immich firewall boot service
+  ansible.builtin.systemd_service:
+    name: primer-immich-firewall.service
+    enabled: true
+    daemon_reload: "{{ immich_firewall_unit.changed }}"
+  when: not ansible_check_mode
+
+- name: Open service ports in the existing firewalld zones
+  when: immich_firewall_service_ports | length > 0
+  block:
+    - name: Find running firewall services
+      ansible.builtin.service_facts:
+
+    - name: Add service ports without reloading firewalld
+      when: ansible_facts.services.get('firewalld.service', {}).get('state') == 'running'
+      block:
+        - name: Find the active and default firewalld zones
+          ansible.posix.firewalld_info:
+            active_zones: true
+          register: immich_firewalld
+
+        - name: Allow the service ports in those zones
+          ansible.posix.firewalld:
+            zone: "{{ item.0 }}"
+            port: "{{ item.1 }}/tcp"
+            state: enabled
+            immediate: true
+            permanent: true
+          loop: >-
+            {{ ((immich_firewalld.collected_zones + [immich_firewalld.firewalld_info.default_zone]) | unique)
+               | product(immich_firewall_service_ports) | list }}

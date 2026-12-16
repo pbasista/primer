@@ -1,0 +1,16 @@
+# {{ ansible_managed }}
+# Replace only this table in a single transaction, even if it does not exist yet.
+destroy table inet primer_immich
+table inet primer_immich {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iifname "lo" accept
+		ct state established,related accept
+		ct state invalid drop
+		meta l4proto { icmp, ipv6-icmp } accept
+		# DHCP replies may not belong to an established flow.
+		meta nfproto ipv4 udp sport 67 udp dport 68 accept
+		meta nfproto ipv6 udp sport 547 udp dport 546 accept
+		tcp dport { {{ immich_firewall_allowed_ports | join(', ') }} } accept
+	}
+}

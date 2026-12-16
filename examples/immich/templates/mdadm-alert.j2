@@ -1,0 +1,23 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Run by `mdadm --monitor` (mdmonitor.service) as: mdadm-alert EVENT ARRAY [DEVICE].
+# Logs the event to the journal (`journalctl -t mdadm-alert`). Failures are
+# logged as critical and also written to the terminals of logged-in users.
+# Test: mdadm --monitor --scan --oneshot --test
+event=$1
+array=$2
+device=${3:-}
+message="$event on $array${device:+ (device $device)}"
+case $event in
+Fail | FailSpare | DegradedArray | DeviceDisappeared)
+    logger --tag mdadm-alert --priority daemon.crit "$message"
+    wall "RAID: $message" 2>/dev/null
+    ;;
+SparesMissing)
+    logger --tag mdadm-alert --priority daemon.warning "$message"
+    ;;
+*)
+    logger --tag mdadm-alert --priority daemon.info "$message"
+    ;;
+esac
+exit 0

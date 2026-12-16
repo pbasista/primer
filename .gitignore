@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+
+# Build artifacts
+build/
+dist/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+
+# Local provisioning and Ansible inventory
+/primer.toml
+/examples/**/inventory.yml
+/examples/**/host_vars/
+
+# Editors
+.idea/
+.vscode/
+*.swp

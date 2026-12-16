@@ -1,0 +1,21 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Immich: database (PostgreSQL)
+
+[Container]
+ContainerName=immich_postgres
+Image={{ immich_postgres_image }}
+Network=immich.network
+NetworkAlias=database
+EnvironmentFile={{ immich_home }}/.config/immich/postgres.env
+Volume={{ immich_state_dir }}/postgres:/var/lib/postgresql/data:z
+PodmanArgs=--shm-size=128m
+
+[Service]
+Restart=always
+RestartSec=10
+# Long enough to download the image if it is missing.
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target

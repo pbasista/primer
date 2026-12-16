@@ -1,0 +1,19 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Immich: machine learning
+
+[Container]
+ContainerName=immich_machine_learning
+Image=ghcr.io/immich-app/immich-machine-learning:{{ immich_version }}
+Network=immich.network
+NetworkAlias=immich-machine-learning
+Volume=immich-model-cache:/cache
+
+[Service]
+Restart=always
+RestartSec=10
+# Long enough to download the image if it is missing.
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target

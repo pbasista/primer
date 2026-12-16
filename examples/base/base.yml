@@ -1,0 +1,69 @@
+# SSH keys and everyday tools for a machine installed by Primer with Arch
+# Linux, Debian or Fedora. The settings are in group_vars/all.yml. Usage:
+#
+#   ansible-galaxy collection install -r requirements.yml
+#   primer inventory > inventory.yml
+#   ansible-playbook -i inventory.yml base.yml --limit NAME
+#
+# 1. The packages convenience_packages (vim and other tools) are installed.
+# 2. ~/.ssh/authorized_keys of authorized_keys_user gets the public keys
+#    authorized_keys; with authorized_keys_exclusive, only those.
+#
+# Running the playbook again changes only what differs from the settings.
+- name: SSH keys and everyday tools
+  hosts: all
+
+  tasks:
+    - name: Check the distribution
+      ansible.builtin.assert:
+        that: ansible_facts.distribution in ["Archlinux", "Debian", "Fedora"]
+        fail_msg: >-
+          {{ ansible_facts.distribution }} is not supported: the playbook
+          supports Arch Linux, Debian and Fedora. On NixOS, set
+          environment.systemPackages and
+          users.users.<name>.openssh.authorizedKeys.keys in configuration.nix
+          instead.
+        quiet: true
+
+    - name: Check authorized_keys
+      ansible.builtin.assert:
+        that: authorized_keys | length > 0
+        fail_msg: authorized_keys is empty; set the public keys in group_vars/all.yml
+        quiet: true
+
+    - name: Update the system (Arch Linux)
+      # Arch Linux does not support installing packages without updating the
+      # whole system to the same state of the repositories.
+      community.general.pacman:
+        update_cache: true
+        upgrade: true
+      when: ansible_facts.distribution == "Archlinux"
+
+    - name: Install the packages (Arch Linux)
+      community.general.pacman:
+        name: "{{ convenience_packages }}"
+      when: ansible_facts.distribution == "Archlinux"
+
+    - name: Install the packages (Debian)
+      ansible.builtin.apt:
+        name: "{{ convenience_packages }}"
+        update_cache: true
+        cache_valid_time: 86400
+      when: ansible_facts.distribution == "Debian"
+
+    - name: Install the Python bindings of dnf5 that Ansible's dnf5 module needs (Fedora)
+      ansible.builtin.command: dnf5 install --assumeyes python3-libdnf5
+      register: libdnf5
+      changed_when: "'Nothing to do' not in libdnf5.stdout"
+      when: ansible_facts.distribution == "Fedora"
+
+    - name: Install the packages (Fedora)
+      ansible.builtin.dnf5:
+        name: "{{ convenience_packages }}"
+      when: ansible_facts.distribution == "Fedora"
+
+    - name: Authorize the SSH keys for {{ authorized_keys_user }}
+      ansible.posix.authorized_key:
+        user: "{{ authorized_keys_user }}"
+        key: "{{ authorized_keys | join('\n') }}"
+        exclusive: "{{ authorized_keys_exclusive | bool }}"

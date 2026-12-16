@@ -1,0 +1,71 @@
+- name: Check raid_disks
+  ansible.builtin.assert:
+    that:
+      - raid_disks is sequence and raid_disks is not string and raid_disks is not mapping
+      - raid_disks | length == 2
+      - raid_disks | select('string') | list | length == 2
+      - raid_disks | unique(case_sensitive=true) | length == 2
+      - raid_disks | select('match', '^/dev/disk/by-id/(?![.]{1,2}\\Z)[A-Za-z0-9._:+-]+\\Z') | list | length == 2
+    fail_msg: >-
+      raid_disks must name two whole drives by their persistent names from
+      /dev/disk/by-id/ (see group_vars/all.yml).
+    quiet: true
+
+- name: Check RAID settings
+  ansible.builtin.assert:
+    that:
+      - not (raid_wipe | bool and raid_reuse_existing | bool)
+      - raid_name is string and raid_name is match('^[A-Za-z0-9][A-Za-z0-9_.-]*\\Z')
+      - raid_filesystem != 'xfs' or raid_name | length <= 12
+      - raid_filesystem != 'ext4' or raid_name | length <= 16
+      - raid_filesystem != 'btrfs' or raid_name | length <= 32
+      - raid_mount is string and raid_mount is match('^/[^\\r\\n]+\\Z')
+    fail_msg: >-
+      raid_wipe and raid_reuse_existing cannot both be true. raid_name must be
+      a valid array name and file system label. raid_mount must be an absolute
+      directory path other than /.
+    quiet: true
+
+- name: Look up the persistent drive links
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+    get_attributes: false
+    get_checksum: false
+    get_mime: false
+  loop: "{{ raid_disks }}"
+  register: raid_disk_links
+
+- name: Check that the persistent names are symlinks
+  ansible.builtin.assert:
+    that: item.stat.islnk | default(false)
+    fail_msg: "{{ item.item }} is not a persistent drive link on {{ inventory_hostname }}."
+    quiet: true
+  loop: "{{ raid_disk_links.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Read the block device behind each drive link
+  ansible.builtin.command:
+    argv: [lsblk, --json, --nodeps, --paths, --output, 'NAME,TYPE,TRAN,MAJ:MIN', --, "{{ item }}"]
+  loop: "{{ raid_disks }}"
+  register: raid_disk_info
+  changed_when: false
+  check_mode: false
+
+- name: Remember the physical RAID members
+  ansible.builtin.set_fact:
+    raid_members: >-
+      {{ raid_disk_info.results | map(attribute='stdout') | map('from_json')
+         | map(attribute='blockdevices') | flatten }}
+
+- name: Check that the links resolve to two different whole disks
+  ansible.builtin.assert:
+    that:
+      - raid_members | length == 2
+      - raid_members | selectattr('type', 'eq', 'disk') | list | length == 2
+      - raid_members | map(attribute='maj:min') | unique | length == 2
+    fail_msg: >-
+      {{ raid_disks | join(' and ') }} must resolve to two different whole
+      block disks, not partitions or other block devices.
+    quiet: true

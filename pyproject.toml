@@ -1,0 +1,108 @@
+[project]
+# "primer" on PyPI is an unrelated project; the command and the import
+# package are still `primer`.
+name = "primer-pxe"
+dynamic = ["version"]
+description = "Explicitly authorized network installation of Arch Linux, Debian, Fedora and NixOS on UEFI machines in an existing LAN."
+readme = "README.md"
+license = "EUPL-1.2"
+license-files = ["LICENSE"]
+authors = [{ name = "Peter Bašista", email = "pbasista@gmail.com" }]
+requires-python = ">=3.11"
+dependencies = []
+keywords = [
+    "pxe",
+    "ipxe",
+    "netboot",
+    "proxydhcp",
+    "provisioning",
+    "unattended-installation",
+    "arch-linux",
+    "debian",
+    "fedora",
+    "nixos",
+    "ansible",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: System :: Boot",
+    "Topic :: System :: Installation/Setup",
+    "Topic :: System :: Systems Administration",
+]
+
+[project.urls]
+Homepage = "https://github.com/pbasista/primer"
+Repository = "https://github.com/pbasista/primer"
+Issues = "https://github.com/pbasista/primer/issues"
+Releases = "https://github.com/pbasista/primer/releases"
+License = "https://github.com/pbasista/primer/blob/main/LICENSE"
+
+[project.scripts]
+primer = "primer.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "ruff>=0.16.10",
+    "ty>=0.0.84",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/primer/__init__.py"
+
+# The bash installer files next to the modules are package data; hatchling
+# packs every file below the package directory.
+[tool.hatch.build.targets.wheel]
+packages = ["src/primer"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.format]
+docstring-code-format = true
+
+[tool.ruff.lint]
+# Pydocstyle (D, PEP 257) keeps docstrings honest; PLR2004 flags magic numbers,
+# so protocol values end up in named constants.  BLE001 makes `except
+# Exception` say why it is right, and RUF100 is what keeps a suppression from
+# outliving the rule it names.  C901 and PLR0912 are the guard against a
+# function growing into several.
+select = ["E", "F", "W", "D", "I", "BLE001", "C901", "PLR0912", "PLR2004", "RUF100"]
+# The formatter keeps code within 88 columns, but E501 is not enforced on
+# comments, docstrings and strings, which the formatter never breaks.
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+
+[tool.ruff.lint.per-file-ignores]
+# Tests need no docstrings and naturally use literal fixture values.
+"tests/**" = ["D", "PLR2004"]
+
+# ty runs over the package only; the tests use deliberately partial fakes.
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.ty.src]
+include = ["src"]
+
+[tool.pytest]
+testpaths = ["tests"]
+# Delete the temporary directories of passing tests; keep failing ones to inspect.
+tmp_path_retention_policy = "failed"

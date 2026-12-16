@@ -1,0 +1,30 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Immich: server
+Wants={{ immich_units | reject('eq', 'immich-server.service') | join(' ') }}
+After={{ immich_units | reject('eq', 'immich-server.service') | join(' ') }}
+
+[Container]
+ContainerName=immich_server
+Image=ghcr.io/immich-app/immich-server:{{ immich_version }}
+Network=immich.network
+NetworkAlias=immich-server
+PublishPort={{ '127.0.0.1:' if immich_loopback_only | bool else '' }}{{ immich_port }}:2283
+EnvironmentFile={{ immich_home }}/.config/immich/immich.env
+# The photos and videos, on the array. If the array is not mounted, the
+# directory is missing and the container does not start; it is tried again
+# every 10 seconds.
+Volume={{ immich_data_dir }}:/data:z
+# What Immich derives from them, outside the array.
+Volume={{ immich_state_dir }}/thumbs:/data/thumbs:z
+Volume={{ immich_state_dir }}/encoded-video:/data/encoded-video:z
+Volume=/etc/localtime:/etc/localtime:ro
+
+[Service]
+Restart=always
+RestartSec=10
+# Long enough to download the image if it is missing.
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target

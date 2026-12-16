@@ -1,0 +1,9 @@
+# {{ ansible_managed }}
+# The selected ATA drives spin down after {{ raid_spindown_minutes }}
+# minutes without access. The drives forget the setting when they
+# lose power, so it is set again whenever they appear ("add"), and only then:
+# hdparm -S sends the ATA command IDLE, which spins a sleeping drive up, and
+# "change" events come at any time.
+{% for disk in raid_spindown_disks %}
+ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", SYMLINK=="{{ disk | regex_replace('^/dev/', '') }}", RUN+="/usr/sbin/hdparm -S {{ hdparm_standby }} $devnode"
+{% endfor %}

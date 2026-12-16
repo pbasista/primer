@@ -1,0 +1,18 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Immich: Redis (Valkey)
+
+[Container]
+ContainerName=immich_redis
+Image={{ immich_redis_image }}
+Network=immich.network
+NetworkAlias=redis
+
+[Service]
+Restart=always
+RestartSec=10
+# Long enough to download the image if it is missing.
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target

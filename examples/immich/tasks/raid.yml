@@ -1,0 +1,565 @@
+- name: Remember the intended array path
+  ansible.builtin.set_fact:
+    raid_target: "/dev/md/{{ raid_name }}"
+
+- name: Wait for block device discovery
+  ansible.builtin.command: udevadm settle
+  changed_when: false
+  check_mode: false
+
+- name: Look for the named array
+  ansible.builtin.stat:
+    path: "{{ raid_target }}"
+    follow: false
+    get_attributes: false
+    get_checksum: false
+    get_mime: false
+  register: raid_named_array
+
+- name: Choose whether to create or open the array
+  ansible.builtin.set_fact:
+    raid_create: "{{ not raid_named_array.stat.exists and not raid_reuse_existing | bool }}"
+
+- name: Refuse to wipe when the array name is occupied
+  ansible.builtin.assert:
+    that: not raid_wipe | bool or raid_create
+    fail_msg: "{{ raid_target }} already exists. Refusing to wipe drives while that name is occupied."
+    quiet: true
+
+- name: Resolve the intended mount point
+  ansible.builtin.command:
+    argv: [realpath, --canonicalize-missing, --, "{{ raid_mount }}"]
+    expand_argument_vars: false
+  register: raid_mount_realpath
+  changed_when: false
+  check_mode: false
+
+- name: Require a canonical mount point
+  ansible.builtin.assert:
+    that: raid_mount_realpath.stdout == raid_mount
+    fail_msg: "raid_mount must use the actual directory path, without symlink or path aliases."
+    quiet: true
+
+- name: Inspect mounts and fstab at the intended mount point
+  ansible.builtin.command:
+    argv: >-
+      {{ ['findmnt', '--list', '--json', '--canonicalize', '--nofsroot',
+          '--mountpoint', raid_mount, '--output', 'TARGET,SOURCE,FSTYPE,FSROOT,OPTIONS'] + item }}
+    expand_argument_vars: false
+  loop:
+    - [--kernel]
+    - [--fstab, --evaluate]
+  register: raid_mount_tables
+  changed_when: false
+  failed_when: raid_mount_tables.rc not in [0, 1] or raid_mount_tables.stderr != ''
+  check_mode: false
+
+- name: Remember the mount and fstab entries at the target
+  ansible.builtin.set_fact:
+    raid_live_mounts: >-
+      {{ (raid_mount_tables.results[0].stdout | from_json).filesystems
+         if raid_mount_tables.results[0].rc == 0 else [] }}
+    raid_fstab_entries: >-
+      {{ (raid_mount_tables.results[1].stdout | from_json).filesystems
+         if raid_mount_tables.results[1].rc == 0 else [] }}
+
+- name: Check that the mount point is available for this operation
+  ansible.builtin.assert:
+    that:
+      - raid_live_mounts | length <= 1
+      - raid_fstab_entries | length <= 1
+      - not raid_create or (raid_live_mounts == [] and raid_fstab_entries == [])
+      - raid_create or raid_reuse_existing | bool or raid_fstab_entries | length == 1
+    fail_msg: >-
+      Refusing to create an array over a live mount or fstab entry at {{ raid_mount }},
+      or to replace competing entries. To recover an existing array without a
+      matching fstab entry, set raid_reuse_existing to true.
+    quiet: true
+
+- name: Check the uncovered mount point
+  when: raid_live_mounts == []
+  block:
+    - name: Inspect the mount directory
+      ansible.builtin.stat:
+        path: "{{ raid_mount }}"
+        follow: false
+        get_attributes: false
+        get_checksum: false
+        get_mime: false
+      register: raid_mount_dir
+
+    - name: Check that the mount path is a directory or does not yet exist
+      ansible.builtin.assert:
+        that: not raid_mount_dir.stat.exists or raid_mount_dir.stat.isdir
+        fail_msg: "{{ raid_mount }} is not a directory."
+        quiet: true
+
+    - name: Look for files that a new mount would hide
+      ansible.builtin.find:
+        paths: ["{{ raid_mount }}"]
+        file_type: any
+        hidden: true
+        recurse: false
+        limit: 1
+      register: raid_mount_contents
+      when: raid_mount_dir.stat.exists
+
+    - name: Refuse to mount over existing files
+      ansible.builtin.assert:
+        that:
+          - raid_mount_contents.matched == 0
+          - raid_mount_contents.skipped_paths == {}
+        fail_msg: "{{ raid_mount }} must be empty before mounting the array there."
+        quiet: true
+      when: raid_mount_dir.stat.exists
+
+- name: Inspect each drive, its partitions and their users
+  ansible.builtin.command:
+    argv: [lsblk, --json, --list, --paths, --output, 'NAME,TYPE,MAJ:MIN,MOUNTPOINTS', --, "{{ item }}"]
+  loop: "{{ raid_disks }}"
+  register: raid_drive_graphs
+  changed_when: false
+  check_mode: false
+
+- name: Remember the two drive topologies
+  ansible.builtin.set_fact:
+    raid_drive_devices: >-
+      {{ raid_drive_graphs.results | map(attribute='stdout') | map('from_json')
+         | map(attribute='blockdevices') | list }}
+
+- name: Recheck the persistent member identities before using the drives
+  ansible.builtin.assert:
+    that: >-
+      item.1 | selectattr('type', 'eq', 'disk') | map(attribute='maj:min') | list
+      == [item.0['maj:min']]
+    fail_msg: "The devices behind {{ raid_disks | join(' and ') }} changed after preflight."
+    quiet: true
+  loop: "{{ raid_members | zip(raid_drive_devices) }}"
+  loop_control:
+    label: "{{ item.0.name }}"
+
+- name: Look for already assembled RAID1 arrays holding either drive
+  ansible.builtin.set_fact:
+    raid_active_arrays: >-
+      {{ raid_drive_devices | flatten | selectattr('type', 'eq', 'raid1')
+         | map(attribute='name') | unique | list }}
+
+- name: Validate the existing members before opening an array
+  when: not raid_create
+  block:
+    - name: Examine the members' RAID 1.2 metadata
+      ansible.builtin.command:
+        argv: [mdadm, --examine, --metadata=1.2, --, "{{ item }}"]
+      environment:
+        LC_ALL: C
+      loop: "{{ raid_disks }}"
+      register: raid_examine
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Check the metadata and checksum on each member
+      ansible.builtin.assert:
+        that:
+          - item.rc == 0
+          - item.stdout is search('(?m)^ +Version :[ ]1[.]2$')
+          - item.stdout is search('(?m)^ +Raid Level :[ ]raid1$')
+          - item.stdout is search('(?m)^ +Raid Devices :[ ]2$')
+          - item.stdout is search('(?m)^ +Checksum :[ ][0-9a-f]+ - correct$')
+        fail_msg: >-
+          {{ item.item }} does not hold valid metadata for a two-drive RAID1
+          array created with metadata 1.2. Recovery will not create or format an array.
+        quiet: true
+      loop: "{{ raid_examine.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Compare both members' RAID identities and roles
+      vars:
+        raid_metadata: "{{ raid_examine.results | map(attribute='stdout') | list }}"
+        raid_array_uuids: >-
+          {{ raid_metadata | map('regex_findall', '(?m)^ +Array UUID : ([0-9a-f:]+)$') | flatten }}
+        raid_device_uuids: >-
+          {{ raid_metadata | map('regex_findall', '(?m)^ +Device UUID : ([0-9a-f:]+)$') | flatten }}
+        raid_roles: >-
+          {{ raid_metadata | map('regex_findall', '(?m)^ +Device Role : Active device ([01])$') | flatten }}
+      ansible.builtin.assert:
+        that:
+          - raid_array_uuids | length == 2 and raid_array_uuids[0] == raid_array_uuids[1]
+          - raid_device_uuids | length == 2 and raid_device_uuids[0] != raid_device_uuids[1]
+          - raid_roles | sort == ['0', '1']
+        fail_msg: "The two drives do not identify themselves as the two members of the same RAID1."
+        quiet: true
+
+    - name: Remember the UUID shared by both members
+      ansible.builtin.set_fact:
+        raid_member_array_uuid: "{{ raid_examine.results[0].stdout | regex_findall('(?m)^ +Array UUID : ([0-9a-f:]+)$') | first }}"
+
+    - name: Refuse competing active arrays when recovering under a free name
+      ansible.builtin.assert:
+        that: raid_named_array.stat.exists or raid_active_arrays | length <= 1
+        fail_msg: "Multiple active arrays use the selected drives. Resolve them before recovery."
+        quiet: true
+
+- name: Check the drives before creation or offline assembly
+  when: raid_create or (not raid_named_array.stat.exists and raid_active_arrays == [])
+  block:
+    - name: Refuse mounted, swap or held block devices
+      ansible.builtin.assert:
+        that:
+          - item.1 | map(attribute='mountpoints') | flatten | list == []
+          - item.1 | rejectattr('type', 'in', ['disk', 'part']) | list == []
+        fail_msg: >-
+          {{ item.0 }} is in use: it or one of its partitions is mounted, used
+          as swap, or held by another block device. No wipe or assembly was attempted.
+        quiet: true
+      loop: "{{ raid_disks | zip(raid_drive_devices) }}"
+      loop_control:
+        label: "{{ item.0 }}"
+
+    - name: Check that the kernel can open every drive and partition exclusively
+      # Covers holders not shown by lsblk, such as a second mounted btrfs device.
+      vars:
+        raid_open_exclusive: |
+          import os
+          import sys
+          for path in sys.argv[1:]:
+              os.close(os.open(path, os.O_RDONLY | os.O_EXCL))
+      ansible.builtin.command:
+        argv: >-
+          {{ [ansible_facts.python.executable, '-c', raid_open_exclusive]
+             + (raid_drive_devices | flatten | map(attribute='name') | list) }}
+      changed_when: false
+      check_mode: false
+
+    - name: Require unpartitioned members unless explicitly wiping
+      ansible.builtin.assert:
+        that: item | length == 1
+        fail_msg: >-
+          {{ item[0].name }} has partitions. Inspect the drive before using it;
+          raid_wipe explicitly permits erasing its signatures.
+        quiet: true
+      loop: "{{ raid_drive_devices }}"
+      loop_control:
+        label: "{{ item[0].name }}"
+      when: not raid_create or not raid_wipe | bool
+
+    - name: Recheck that the intended array path is still free
+      ansible.builtin.stat:
+        path: "{{ raid_target }}"
+        follow: false
+        get_attributes: false
+        get_checksum: false
+        get_mime: false
+      register: raid_current_target
+
+    - name: Refuse to take over an occupied array path
+      ansible.builtin.assert:
+        that: not raid_current_target.stat.exists
+        fail_msg: "{{ raid_target }} appeared during setup. Resolve the name conflict before proceeding."
+        quiet: true
+
+- name: Inspect the mdadm configuration for the intended name
+  ansible.builtin.stat:
+    path: "{{ mdadm_conf }}"
+    follow: true
+    get_attributes: false
+    get_checksum: false
+    get_mime: false
+  register: raid_config_stat
+
+- name: Read the existing mdadm configuration
+  ansible.builtin.slurp:
+    src: "{{ mdadm_conf }}"
+  register: raid_config
+  when: raid_config_stat.stat.exists
+
+- name: Identify configuration records by array name or verified UUID
+  ansible.builtin.set_fact:
+    raid_config_name_pattern: >-
+      {{ '^[ \t]*ARRAY[ \t]+(?:' ~ (raid_target | regex_escape)
+         ~ '|' ~ (raid_name | regex_escape) ~ ')(?:[ \t]|$)' }}
+    raid_config_uuid_pattern: >-
+      {{ '[ \t]+UUID=' ~ (raid_member_array_uuid | default('') | regex_escape) ~ '(?:[ \t]|$)' }}
+
+- name: Check that the configured array name is free or belongs to these drives
+  vars:
+    raid_config_lines: "{{ (raid_config.content | default('') | b64decode).splitlines() }}"
+    raid_configured_arrays: "{{ raid_config_lines | select('match', raid_config_name_pattern) | list }}"
+    raid_configured_members: >-
+      {{ raid_config_lines | select('match', '^[ \t]*ARRAY[ \t]+') | select('search', raid_config_uuid_pattern) | list }}
+  ansible.builtin.assert:
+    that:
+      - raid_configured_arrays | length <= 1
+      - raid_create or raid_configured_members | length <= 1
+      - raid_configured_arrays == [] or (not raid_create and raid_configured_arrays[0] in raid_configured_members)
+    fail_msg: >-
+      {{ mdadm_conf }} has conflicting records for the selected array or the
+      name {{ raid_name }}. Resolve them before proceeding.
+    quiet: true
+
+- name: Assemble the verified offline RAID1 read-only
+  ansible.builtin.command:
+    argv: >-
+      {{ ['mdadm', '--assemble', '--readonly', '--metadata=1.2', '--uuid=' ~ raid_member_array_uuid,
+          raid_target] + raid_disks }}
+  register: raid_assembled
+  when: not raid_create and not raid_named_array.stat.exists and raid_active_arrays == []
+  changed_when: true
+
+- name: Create a RAID1 only on the checked drives
+  when: raid_create
+  block:
+    - name: Probe the drives for recognizable signatures
+      ansible.builtin.command:
+        argv: [wipefs, --json, --output, TYPE, --, "{{ item }}"]
+      loop: "{{ raid_disks }}"
+      register: raid_signatures
+      when: not raid_wipe | bool
+      changed_when: false
+      check_mode: false
+
+    - name: Refuse known signatures unless explicitly wiping
+      ansible.builtin.assert:
+        that: (item.stdout | from_json).signatures == []
+        fail_msg: >-
+          {{ item.item }} contains a recognizable signature. Use raid_reuse_existing
+          to recover a matching array, or inspect the drive and explicitly set
+          raid_wipe to erase its signatures.
+        quiet: true
+      loop: "{{ raid_signatures.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: not raid_wipe | bool
+
+    - name: Erase signatures on the drives and their partitions
+      ansible.builtin.command:
+        argv: [wipefs, --all, --, "{{ item.name }}"]
+      # Erase the partitions before removing the partition tables on the drives.
+      loop: "{{ raid_drive_devices | flatten | sort(attribute='type', reverse=true) }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: raid_wipe | bool
+      changed_when: true
+
+    - name: Create the two-drive array
+      ansible.builtin.command:
+        argv: >-
+          {{ ['mdadm', '--create', raid_target, '--name=' ~ raid_name,
+              '--homehost=any', '--level=1', '--raid-devices=2', '--metadata=1.2',
+              '--bitmap=internal', '--run']
+             + (['--assume-clean'] if raid_assume_clean | bool else [])
+             + raid_disks }}
+      # The internal bitmap limits which regions need resynchronizing after a crash.
+      changed_when: true
+
+- name: Select the array without stopping an automatically assembled device
+  ansible.builtin.set_fact:
+    raid_device: >-
+      {{ raid_active_arrays[0] if not raid_create and not raid_named_array.stat.exists
+         and raid_active_arrays | length == 1 else raid_target }}
+
+- name: Wait for an assembled or newly created array to appear
+  ansible.builtin.command: udevadm settle
+  changed_when: false
+  when: raid_create or raid_assembled is changed
+
+- name: Read the actual array level, state and metadata
+  ansible.builtin.command:
+    argv: [mdadm, --detail, --, "{{ raid_device }}"]
+  environment:
+    LC_ALL: C
+  register: raid_state
+  changed_when: false
+
+- name: Read the actual array members from the kernel
+  ansible.builtin.command:
+    argv: [lsblk, --inverse, --list, --paths, --json, --output, 'NAME,TYPE,MAJ:MIN', --, "{{ raid_device }}"]
+  register: raid_actual_devices
+  changed_when: false
+
+- name: Check that the running two-drive RAID1 is exactly the selected array
+  vars:
+    raid_array_devices: "{{ (raid_actual_devices.stdout | from_json).blockdevices }}"
+    raid_running_uuids: "{{ raid_state.stdout | regex_findall('(?m)^ +UUID : ([0-9a-f:]+) *(?:[(].*[)])?$') }}"
+  ansible.builtin.assert:
+    that:
+      - raid_state.stdout is search('(?m)^ +Version :[ ]1[.]2$')
+      - raid_state.stdout is search('(?m)^ +Raid Level :[ ]raid1$')
+      - raid_state.stdout is search('(?m)^ +Raid Devices :[ ]2$')
+      - raid_state.stdout is search('(?m)^ +Total Devices :[ ]2$')
+      - raid_state.stdout is search('(?m)^ +Active Devices :[ ]2$')
+      - raid_state.stdout is not search('(?m)^.*Reshape Status :')
+      - raid_running_uuids | length == 1
+      - raid_create or raid_running_uuids == [raid_member_array_uuid]
+      - raid_array_devices | length == 3
+      - raid_array_devices | selectattr('type', 'eq', 'raid1') | list | length == 1
+      - >-
+        raid_array_devices | selectattr('type', 'eq', 'disk') | map(attribute='maj:min') | sort
+        == raid_members | map(attribute='maj:min') | sort
+    fail_msg: >-
+      {{ raid_device }} is not an active, complete two-drive RAID1 on exactly
+      {{ raid_disks | join(' and ') }} with the expected identity.
+    quiet: true
+
+- name: Create the GPT partition only on a newly created array
+  community.general.parted:
+    device: "{{ raid_device }}"
+    label: gpt
+    number: 1
+    name: "{{ raid_name }}"
+    state: present
+  when: raid_create
+
+- name: Wait for a newly created partition
+  ansible.builtin.command: udevadm settle
+  when: raid_create
+  changed_when: false
+
+- name: Inspect the verified array's partition devices
+  ansible.builtin.command:
+    argv: [lsblk, --json, --list, --paths, --output, 'NAME,TYPE', --, "{{ raid_device }}"]
+  register: raid_layout
+  changed_when: false
+
+- name: Require exactly one partition and no other dependent block devices
+  vars:
+    raid_layout_devices: "{{ (raid_layout.stdout | from_json).blockdevices }}"
+  ansible.builtin.assert:
+    that:
+      - raid_layout_devices | length == 2
+      - raid_layout_devices | selectattr('type', 'eq', 'part') | list | length == 1
+    fail_msg: "{{ raid_device }} must have exactly one partition and no other dependent block devices."
+    quiet: true
+
+- name: Remember the partition that was actually verified
+  ansible.builtin.set_fact:
+    raid_partition: >-
+      {{ (raid_layout.stdout | from_json).blockdevices
+         | selectattr('type', 'eq', 'part') | map(attribute='name') | first }}
+
+- name: Create the file system only on a newly created array
+  community.general.filesystem:
+    dev: "{{ raid_partition }}"
+    fstype: "{{ raid_filesystem }}"
+    opts: "{{ raid_filesystems[raid_filesystem].mkfs }}"
+  when: raid_create
+
+- name: Probe the verified partition for its file system and UUID
+  ansible.builtin.command:
+    argv: [blkid, --probe, --output, export, --, "{{ raid_partition }}"]
+  register: raid_partition_probe
+  changed_when: false
+  failed_when: false
+
+- name: Verify the configured file system on the partition
+  vars:
+    raid_partition_uuids: "{{ raid_partition_probe.stdout | regex_findall('(?m)^UUID=([0-9a-fA-F-]+)$') }}"
+  ansible.builtin.assert:
+    that:
+      - raid_partition_probe.rc == 0
+      - ('TYPE=' ~ raid_filesystem) in raid_partition_probe.stdout_lines
+      - raid_partition_uuids | length == 1
+    fail_msg: >-
+      {{ raid_partition }} does not have an unambiguous {{ raid_filesystem }} file
+      system and UUID. No existing array will be repartitioned or formatted.
+    quiet: true
+
+- name: Remember the UUID to mount and the array UUID to monitor
+  ansible.builtin.set_fact:
+    raid_mount_uuid: "{{ raid_partition_probe.stdout | regex_findall('(?m)^UUID=([0-9a-fA-F-]+)$') | first }}"
+    raid_array_uuid: "{{ raid_state.stdout | regex_findall('(?m)^ +UUID : ([0-9a-f:]+) *(?:[(].*[)])?$') | first }}"
+
+- name: Verify that existing mounts and fstab point to the verified partition
+  ansible.builtin.assert:
+    that:
+      - item.target == raid_mount
+      - item.source == raid_partition
+      - item.fstype == raid_filesystem
+      - item.fsroot is none or item.fsroot == '/'
+      - item.options is not search('(^|,)(bind|rbind|subvol=[^,]*|subvolid=[^,]*)(,|$)') or item.fsroot == '/'
+    fail_msg: >-
+      {{ raid_mount }} already has a mount or fstab entry that does not use
+      the root of {{ raid_partition }} as a {{ raid_filesystem }} file system.
+      Resolve it before mounting the array there.
+    quiet: true
+  loop: "{{ raid_live_mounts + raid_fstab_entries }}"
+  loop_control:
+    label: "{{ item.target }}"
+
+- name: Publish the newly created file system's UUID link
+  ansible.builtin.command:
+    argv: [udevadm, trigger, --action=change, --settle, --, "{{ raid_partition }}"]
+  when: raid_create
+  changed_when: false
+
+- name: Look up the UUID that will be written to fstab
+  ansible.builtin.stat:
+    path: "/dev/disk/by-uuid/{{ raid_mount_uuid }}"
+    follow: false
+    get_attributes: false
+    get_checksum: false
+    get_mime: false
+  register: raid_mount_uuid_link
+
+- name: Refuse a UUID that does not point to the verified partition
+  ansible.builtin.assert:
+    that:
+      - raid_mount_uuid_link.stat.islnk | default(false)
+      - raid_mount_uuid_link.stat.lnk_source == raid_partition
+    fail_msg: "UUID={{ raid_mount_uuid }} does not resolve to {{ raid_partition }}. Check for duplicate UUIDs."
+    quiet: true
+
+- name: Enable writes on the array assembled by this recovery
+  ansible.builtin.command:
+    argv: [mdadm, --readwrite, --, "{{ raid_device }}"]
+  when: raid_assembled is changed
+  changed_when: true
+
+- name: Mount the file system on {{ raid_mount }}
+  ansible.posix.mount:
+    path: "{{ raid_mount }}"
+    src: "UUID={{ raid_mount_uuid }}"
+    fstype: "{{ raid_filesystem }}"
+    # Boot with a missing array, and avoid writes to access times when reading.
+    opts: defaults,noatime,nofail
+    state: mounted
+
+- name: Record the array in {{ mdadm_conf }}
+  ansible.builtin.lineinfile:
+    path: "{{ mdadm_conf }}"
+    regexp: >-
+      {{ raid_config_name_pattern }}|^[ \t]*ARRAY[ \t]+[^#]*[ \t]+UUID={{ raid_array_uuid | regex_escape }}(?:[ \t]|$)
+    line: "ARRAY {{ raid_target }} UUID={{ raid_array_uuid }}"
+    create: true
+    mode: "0644"
+  notify: Restart mdmonitor
+
+- name: Write the program that reports the array's events
+  ansible.builtin.template:
+    src: mdadm-alert.j2
+    dest: /usr/local/sbin/mdadm-alert
+    mode: "0755"
+  notify: Restart mdmonitor
+
+- name: Report the array's events with that program
+  # mdmonitor.service requires either MAILADDR or PROGRAM in {{ mdadm_conf }}.
+  ansible.builtin.lineinfile:
+    path: "{{ mdadm_conf }}"
+    regexp: '^PROGRAM '
+    line: PROGRAM /usr/local/sbin/mdadm-alert
+  notify: Restart mdmonitor
+
+- name: Monitor the array
+  ansible.builtin.systemd_service:
+    name: mdmonitor.service
+    state: started
+
+- name: Report the initial synchronization
+  # Initial synchronization keeps the drives awake and can take hours.
+  ansible.builtin.debug:
+    msg: >-
+      The array synchronizes its drives:
+      {{ raid_state.stdout | regex_search('(Resync|Rebuild|Recovery) Status : .*') }}.
+      They spin down only after that (progress: cat /proc/mdstat).
+  when: raid_state.stdout is search('(Resync|Rebuild|Recovery) Status :')

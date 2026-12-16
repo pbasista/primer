@@ -1,0 +1,6 @@
+# Collections used by immich.yml besides ansible-core's own modules:
+#   ansible-galaxy collection install -r requirements.yml
+# (The `ansible` package from PyPI already includes them.)
+collections:
+  - name: ansible.posix          # mount
+  - name: community.general      # parted, filesystem, pacman

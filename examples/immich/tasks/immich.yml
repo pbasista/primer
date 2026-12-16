@@ -1,0 +1,214 @@
+- name: Create the account {{ immich_user }}
+  # A regular account (no system account), so that useradd assigns it the
+  # subordinate user and group IDs of rootless containers. It has no
+  # password and no login shell.
+  ansible.builtin.user:
+    name: "{{ immich_user }}"
+    comment: Immich
+    shell: /usr/sbin/nologin
+  register: immich_account
+
+- name: Remember the account's user ID and home directory
+  ansible.builtin.set_fact:
+    immich_uid: "{{ immich_account.uid }}"
+    immich_home: "{{ immich_account.home }}"
+
+- name: Read the subordinate user and group IDs
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop:
+    - /etc/subuid
+    - /etc/subgid
+  register: immich_subids
+
+- name: Check the subordinate user and group IDs of {{ immich_user }}
+  ansible.builtin.assert:
+    that: >-
+      immich_subids.results | map(attribute='content') | map('b64decode')
+      | select('search', '(?m)^(' ~ immich_user ~ '|' ~ immich_uid ~ '):') | list | length == 2
+    fail_msg: >-
+      {{ immich_user }} has no entry in /etc/subuid or /etc/subgid. Add one
+      with a range that no other account uses, for example:
+      usermod --add-subuids 500000-565535 --add-subgids 500000-565535 {{ immich_user }}
+    quiet: true
+
+- name: Start the user services at boot, without a login, for {{ immich_user }}
+  ansible.builtin.command: loginctl enable-linger {{ immich_user }}
+  args:
+    creates: /var/lib/systemd/linger/{{ immich_user }}
+
+- name: Start the systemd user instance of {{ immich_user }}
+  ansible.builtin.systemd_service:
+    name: user@{{ immich_uid }}.service
+    state: started
+
+- name: Look for Immich's directory on the array
+  ansible.builtin.stat:
+    path: "{{ immich_data_dir }}"
+  register: immich_data_dir_stat
+
+- name: Give the files of an earlier installation to {{ immich_user }}
+  # On a reused array, they belong to the user ID that the account had in the
+  # earlier installation.
+  ansible.builtin.command: chown -R {{ immich_user }}:{{ immich_user }} {{ immich_data_dir }}
+  when: >-
+    immich_data_dir_stat.stat.exists
+    and (immich_data_dir_stat.stat.uid | string != immich_uid | string
+         or immich_data_dir_stat.stat.gid | string != immich_account.group | string)
+  changed_when: true
+
+- name: Create Immich's directory on the array
+  ansible.builtin.file:
+    path: "{{ immich_data_dir }}"
+    state: directory
+    owner: "{{ immich_user }}"
+    group: "{{ immich_user }}"
+    mode: "0700"
+
+- name: Create the directories of the thumbnails and transcoded videos
+  ansible.builtin.file:
+    path: "{{ immich_state_dir }}/{{ item }}"
+    state: directory
+    owner: "{{ immich_user }}"
+    group: "{{ immich_user }}"
+    mode: "0700"
+  loop:
+    - thumbs
+    - encoded-video
+
+- name: Create the database directory
+  # Only if it is missing: PostgreSQL in its container changes the owner to
+  # one of the subordinate user IDs.
+  ansible.builtin.command: >-
+    install --directory --owner={{ immich_user }} --group={{ immich_user }}
+    --mode=0700 {{ immich_state_dir }}/postgres
+  args:
+    creates: "{{ immich_state_dir }}/postgres"
+
+- name: Create the configuration directories
+  ansible.builtin.file:
+    path: "{{ immich_home }}/{{ item }}"
+    state: directory
+    owner: "{{ immich_user }}"
+    group: "{{ immich_user }}"
+    mode: "0700"
+  loop:
+    - .config
+    - .config/containers
+    - .config/containers/systemd
+    - .config/immich
+
+- name: Read the database password
+  ansible.builtin.slurp:
+    src: "{{ immich_home }}/.config/immich/postgres.env"
+  register: immich_postgres_env
+  failed_when: false
+  no_log: true
+
+- name: Keep the database password, or choose one
+  ansible.builtin.set_fact:
+    immich_db_password: >-
+      {{ (immich_postgres_env.content | b64decode
+          | regex_search('^POSTGRES_PASSWORD=(\w+)$', '\1', multiline=True) | first)
+         if immich_postgres_env.content is defined
+         else lookup('ansible.builtin.password', '/dev/null', chars=['ascii_letters', 'digits'], length=32) }}
+  no_log: true
+
+- name: Write the environment files
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ immich_home }}/.config/immich/{{ item }}"
+    owner: "{{ immich_user }}"
+    group: "{{ immich_user }}"
+    mode: "0600"
+  loop:
+    - immich.env
+    - postgres.env
+  no_log: true
+  notify: Restart Immich
+
+- name: Write the Quadlet units (systemd user services of the containers)
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ immich_home }}/.config/containers/systemd/{{ item }}"
+    owner: "{{ immich_user }}"
+    group: "{{ immich_user }}"
+    mode: "0644"
+  loop: >-
+    {{ ['immich.network', 'immich-database.container', 'immich-redis.container',
+        'immich-server.container']
+       + (['immich-machine-learning.container'] if immich_machine_learning | bool else []) }}
+  notify: Restart Immich
+
+- name: Run commands of {{ immich_user }}
+  become: true
+  become_user: "{{ immich_user }}"
+  become_method: ansible.builtin.su
+  become_flags: -s /bin/sh
+  environment:
+    XDG_RUNTIME_DIR: /run/user/{{ immich_uid }}
+  block:
+    - name: Look for the machine-learning unit
+      ansible.builtin.stat:
+        path: "{{ immich_home }}/.config/containers/systemd/immich-machine-learning.container"
+      register: immich_ml_unit
+      when: not immich_machine_learning | bool
+
+    - name: Stop and remove the machine-learning container
+      when: not immich_machine_learning | bool and immich_ml_unit.stat.exists
+      block:
+        - name: Stop the machine-learning container
+          ansible.builtin.systemd_service:
+            name: immich-machine-learning.service
+            state: stopped
+            scope: user
+
+        - name: Remove the machine-learning unit
+          ansible.builtin.file:
+            path: "{{ immich_home }}/.config/containers/systemd/immich-machine-learning.container"
+            state: absent
+          notify: Restart Immich
+
+    - name: Look for the container images
+      ansible.builtin.command: podman image exists {{ item }}
+      loop: "{{ immich_images }}"
+      register: immich_images_present
+      changed_when: false
+      failed_when: immich_images_present.rc not in [0, 1]
+
+    - name: Download the container images (about 1 GB the first time)
+      ansible.builtin.command: podman pull --quiet {{ item.item }}
+      loop: "{{ immich_images_present.results | selectattr('rc', 'eq', 1) }}"
+      loop_control:
+        label: "{{ item.item }}"
+      changed_when: true
+
+    - name: Apply changed units and settings
+      ansible.builtin.meta: flush_handlers
+
+    - name: Start Immich
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: started
+        scope: user
+      loop: "{{ immich_units }}"
+
+- name: Wait for Immich to answer
+  ansible.builtin.uri:
+    url: http://127.0.0.1:{{ immich_port }}/api/server/ping
+    use_proxy: false
+  register: immich_ping
+  until: immich_ping.status == 200
+  retries: 60
+  delay: 5
+
+- name: Show how to reach Immich
+  ansible.builtin.debug:
+    msg: >-
+      {% if immich_loopback_only | bool %}
+      Immich listens on the target's 127.0.0.1:{{ immich_port }} only.
+      Reach it through an SSH tunnel or a local reverse proxy.
+      {% else %}
+      Open http://{{ ansible_host | default(inventory_hostname) }}:{{ immich_port }}/
+      to register the administrator account or sign in.
+      {% endif %}

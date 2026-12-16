@@ -1,0 +1,33 @@
+# Settings of base.yml. They apply to every machine the playbook runs on;
+# to set them for one machine NAME only, put them into host_vars/NAME.yml
+# next to this directory.
+
+# Packages to install, by names that Arch Linux, Debian and Fedora share.
+convenience_packages:
+  - bash-completion
+  - curl
+  - htop
+  - less
+  - rsync
+  - tmux
+  - vim
+
+# The account whose ~/.ssh/authorized_keys receives authorized_keys: root,
+# or for example the regular account of `user` in Primer's profile. The
+# account must exist.
+authorized_keys_user: root
+
+# Public keys that may log in as authorized_keys_user, one entry per key in
+# the format of an authorized_keys line. A key can also be read from a file
+# on the computer that runs Ansible:
+#
+# authorized_keys:
+#   - ssh-ed25519 AAAAC3Nz... admin@example.invalid
+#   - "{{ lookup('ansible.builtin.file', '~/.ssh/id_ed25519.pub') }}"
+authorized_keys: []
+
+# false adds authorized_keys to the keys already in the file, such as those
+# from Primer's profile. true makes the file contain only authorized_keys, so
+# that a key removed from the list can no longer log in; the list must then
+# include the key Ansible logs in with, or the next run cannot connect.
+authorized_keys_exclusive: false

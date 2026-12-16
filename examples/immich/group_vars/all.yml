@@ -1,0 +1,97 @@
+# Settings of immich.yml. They apply to every machine the playbook runs on;
+# to set them for one machine NAME only, put them into host_vars/NAME.yml
+# next to this directory.
+
+# The two drives of the RAID1 array, by their persistent names from
+# /dev/disk/by-id/ on the machine (`ls -l /dev/disk/by-id/`). These are
+# examples and must be replaced.
+raid_disks:
+  - /dev/disk/by-id/ata-EXAMPLE_DRIVE_1
+  - /dev/disk/by-id/ata-EXAMPLE_DRIVE_2
+
+# false refuses drives with detectable storage signatures. It cannot tell
+# whether a disk holds other data: choose drives that you intend to use up.
+# true explicitly permits wiping the two unmounted, inactive member drives.
+# Turn it back off once the array is created.
+raid_wipe: false
+
+# true requires an existing RAID1 array on these exact drives and a single
+# partition with the configured file system. No array, partition, or file
+# system is created in this mode. Excludes raid_wipe.
+raid_reuse_existing: false
+
+# true creates the array without the initial synchronization, which copies
+# one drive to the other and takes hours on large drives (the drives cannot
+# spin down meanwhile). Only for drives whose contents are already identical,
+# such as new drives filled with zeros: otherwise the regions that were never
+# written differ, and the monthly check of the array (mdcheck, checkarray)
+# reports them as mismatches. The file system itself is not affected: it
+# reads only what it has written, and every write goes to both drives.
+raid_assume_clean: false
+
+# Array name: /dev/md/data, also the name of its partition and the label of
+# its file system (at most 12 characters for xfs, 16 for ext4). The array is
+# not specific to Immich and can hold other data as well.
+raid_name: data
+
+# File system of the array's partition: btrfs, ext4 or xfs.
+raid_filesystem: btrfs
+
+# Mount point of the array's file system.
+raid_mount: /srv/data
+
+# Standby timer for directly attached ATA/SATA drives: 1 to 20 minutes, or
+# a multiple of 30 up to 330. Other drives are left alone. 0 removes the
+# managed udev rule without sending an ATA command; an active timer may
+# remain until the drive loses power.
+raid_spindown_minutes: 10
+
+# Immich's directory on the array, which its server sees as /data: the
+# photos and videos (library/ and upload/), the profile pictures (profile/)
+# and the database backups that Immich writes every night (backups/).
+immich_data_dir: "{{ raid_mount }}/immich"
+
+# Immich's directory for what it derives from the files on the array, by
+# default in the home directory of immich_user: the database (postgres/),
+# the thumbnails (thumbs/) and the transcoded videos (encoded-video/). The
+# machine-learning models are in Podman's volume immich-model-cache, also in
+# that home directory. If they are lost, Immich generates the thumbnails,
+# videos and models again, and the database can be restored from a backup
+# in backups/ on the array
+# (https://docs.immich.app/administration/backup-and-restore).
+immich_state_dir: "{{ immich_home }}/.local/share/immich"
+
+# The regular account that runs Immich (rootless Podman, systemd user units).
+immich_user: immich
+
+# Immich release: https://github.com/immich-app/immich/releases. Read the
+# release notes before changing it; running the playbook again upgrades.
+immich_version: v3.3.1
+
+# The database and Redis images that belong to this release, from its
+# docker-compose.yml (https://github.com/immich-app/immich/releases).
+immich_postgres_image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23
+immich_redis_image: docker.io/valkey/valkey:9@sha256:c123e3715db63d06d4ad6964884037aa0d5d4d703939b9929954112889708e1d
+
+# Immich's HTTP port is reachable on all target interfaces by default.
+# Enable loopback-only mode if an SSH tunnel or a local reverse proxy
+# should be the only way to reach it.
+immich_port: 2283
+immich_loopback_only: false
+
+# Smart search, face recognition and text recognition. false leaves out the
+# machine-learning container, for machines with little memory; then also
+# turn off machine learning in Immich's administration settings.
+immich_machine_learning: true
+
+# SSD or HDD: tunes the database for the drive of immich_state_dir.
+immich_db_storage_type: SSD
+
+# On a dedicated Immich host the managed input policy allows the active
+# SSH port and the Immich HTTP port (unless loopback-only). If firewalld is
+# running, open the service ports there too without reloading it. Set
+# false to skip firewall management on this run.
+immich_manage_firewall: true
+
+# Extra TCP ports for the managed policy (e.g. [443] for an HTTPS proxy).
+firewall_tcp_ports: []

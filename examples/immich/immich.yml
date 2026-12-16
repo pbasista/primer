@@ -1,0 +1,154 @@
+# Immich on a RAID1 array, for a Primer target running Arch Linux, Debian 13+
+# or Fedora 41+. The settings are in group_vars/all.yml. Usage:
+#
+#   ansible-galaxy collection install -r requirements.yml
+#   primer inventory > inventory.yml
+#   ansible-playbook -i inventory.yml immich.yml --limit NAME
+#
+# 1. tasks/raid.yml: a RAID1 array of the two drives raid_disks with one
+#    partition and a file system (raid_filesystem) on it, mounted on
+#    raid_mount, and monitored by mdmonitor (templates/mdadm-alert reports
+#    the events).
+#    tasks/spindown.yml: standby timer for directly attached ATA/SATA drives.
+# 2. tasks/immich.yml: Immich in rootless Podman containers that run as
+#    systemd user services of the regular account immich_user, with the
+#    photos and videos on the array, and the database, thumbnails and other
+#    files derived from them in the account's home directory. Immich is
+#    reachable directly over HTTP on the target.
+# 3. tasks/firewall.yml: dedicated nftables input policy for SSH and Immich.
+#
+# Running the playbook again changes only what differs from the settings.
+- name: Immich on a RAID1 array
+  hosts: all
+  vars:
+    packages: >-
+      {{ ['aardvark-dns', raid_filesystems[raid_filesystem].package, 'mdadm',
+          'parted', 'passt', 'podman']
+         + (['hdparm'] if raid_spindown_disks else [])
+         + (['nftables'] if immich_manage_firewall | bool else []) }}
+    # The file systems for the array: their tools and mkfs options.
+    raid_filesystems:
+      btrfs:
+        package: btrfs-progs
+        mkfs: --label {{ raid_name }}
+      ext4:
+        package: e2fsprogs
+        # Initializes the inode tables and the journal now, instead of in the
+        # background for hours after the first mount, which would keep the
+        # drives from spinning down.
+        mkfs: -L {{ raid_name }} -E lazy_itable_init=0,lazy_journal_init=0
+      xfs:
+        package: xfsprogs
+        mkfs: -L {{ raid_name }}
+    # Debian's podman needs these for rootless containers in systemd units.
+    debian_packages:
+      - dbus-user-session
+      - uidmap
+    mdadm_conf: "{{ '/etc/mdadm/mdadm.conf' if ansible_facts.os_family == 'Debian' else '/etc/mdadm.conf' }}"
+    # hdparm -S counts in units of 5 seconds up to 240 (20 minutes), then
+    # 241 to 251 stand for 1 to 11 times 30 minutes.
+    hdparm_standby: >-
+      {{ raid_spindown_minutes | int * 12 if raid_spindown_minutes | int <= 20
+         else 240 + raid_spindown_minutes | int // 30 }}
+    immich_units: >-
+      {{ ['immich-database.service', 'immich-redis.service']
+         + (['immich-machine-learning.service'] if immich_machine_learning | bool else [])
+         + ['immich-server.service'] }}
+    immich_images: >-
+      {{ [immich_postgres_image, immich_redis_image,
+          'ghcr.io/immich-app/immich-server:' ~ immich_version]
+         + (['ghcr.io/immich-app/immich-machine-learning:' ~ immich_version]
+            if immich_machine_learning | bool else []) }}
+
+  tasks:
+    - name: Check the distribution
+      ansible.builtin.assert:
+        that: >-
+          ansible_facts.distribution == 'Archlinux'
+          or (ansible_facts.distribution == 'Debian' and ansible_facts.distribution_major_version | int >= 13)
+          or (ansible_facts.distribution == 'Fedora' and ansible_facts.distribution_major_version | int >= 41)
+        fail_msg: >-
+          The playbook supports Arch Linux, Debian 13+ and Fedora 41+.
+          On NixOS, set up Immich with services.immich instead.
+        quiet: true
+
+    - name: Check that the host uses cgroup v2
+      ansible.builtin.stat:
+        path: /sys/fs/cgroup/cgroup.controllers
+      register: immich_cgroup
+
+    - name: Check deployment prerequisites
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.user_uid == 0
+          - ansible_facts.service_mgr == 'systemd'
+          - immich_cgroup.stat.exists
+          - raid_filesystem in raid_filesystems
+          - immich_port is integer and 1024 <= immich_port <= 65535
+          - >-
+            raid_spindown_minutes is integer
+            and (0 <= raid_spindown_minutes <= 20
+                 or (30 <= raid_spindown_minutes <= 330 and raid_spindown_minutes % 30 == 0))
+        fail_msg: >-
+          Run as root on a systemd host with cgroup v2. raid_filesystem must
+          be one of {{ raid_filesystems | join(', ') }}, immich_port must be
+          an unprivileged TCP port, and raid_spindown_minutes must be
+          0 to 20 or a multiple of 30 up to 330.
+        quiet: true
+
+    - name: Validate the requested RAID members before changing the host
+      ansible.builtin.import_tasks: tasks/raid_preflight.yml
+
+    - name: Select drives for the ATA standby timer
+      ansible.builtin.set_fact:
+        raid_spindown_disks: >-
+          {{ raid_members | zip(raid_disks) | selectattr('0.tran', 'in', ['ata', 'sata'])
+             | map(attribute='1') | list if raid_spindown_minutes > 0 else [] }}
+
+    - name: Install packages
+      ansible.builtin.import_tasks: tasks/packages.yml
+
+    - name: Check that Podman provides the user Quadlet generator
+      ansible.builtin.stat:
+        path: /usr/lib/systemd/user-generators/podman-user-generator
+        follow: true
+      register: immich_quadlet
+
+    - name: Require Quadlet before any storage changes
+      ansible.builtin.assert:
+        that: immich_quadlet.stat.executable | default(false)
+        fail_msg: The installed Podman package does not provide the systemd user Quadlet generator.
+        quiet: true
+
+    - name: Apply the managed firewall
+      ansible.builtin.include_tasks: tasks/firewall.yml
+      when: immich_manage_firewall | bool
+
+    - name: Configure the drive standby timer
+      ansible.builtin.import_tasks: tasks/spindown.yml
+
+    - name: Set up the RAID1 array
+      ansible.builtin.import_tasks: tasks/raid.yml
+
+    - name: Set up Immich
+      ansible.builtin.import_tasks: tasks/immich.yml
+
+  handlers:
+    - name: Restart Immich
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: restarted
+        scope: user
+        daemon_reload: true
+      loop: "{{ immich_units }}"
+      become: true
+      become_user: "{{ immich_user }}"
+      become_method: ansible.builtin.su
+      become_flags: -s /bin/sh
+      environment:
+        XDG_RUNTIME_DIR: /run/user/{{ immich_uid }}
+
+    - name: Restart mdmonitor
+      ansible.builtin.systemd_service:
+        name: mdmonitor.service
+        state: restarted

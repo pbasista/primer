@@ -1,0 +1,30 @@
+- name: Update the system (Arch Linux)
+  # Arch Linux does not support installing packages without updating the
+  # whole system to the same state of the repositories.
+  community.general.pacman:
+    update_cache: true
+    upgrade: true
+  when: ansible_facts.distribution == "Archlinux"
+
+- name: Install the packages (Arch Linux)
+  community.general.pacman:
+    name: "{{ packages }}"
+  when: ansible_facts.distribution == "Archlinux"
+
+- name: Install the packages (Debian)
+  ansible.builtin.apt:
+    name: "{{ packages + debian_packages }}"
+    update_cache: true
+    cache_valid_time: 86400
+  when: ansible_facts.distribution == "Debian"
+
+- name: Install the Python bindings of dnf5 that Ansible's dnf5 module needs (Fedora)
+  ansible.builtin.command: dnf5 install --assumeyes python3-libdnf5
+  register: libdnf5
+  changed_when: "'Nothing to do' not in libdnf5.stdout"
+  when: ansible_facts.distribution == "Fedora"
+
+- name: Install the packages (Fedora)
+  ansible.builtin.dnf5:
+    name: "{{ packages }}"
+  when: ansible_facts.distribution == "Fedora"

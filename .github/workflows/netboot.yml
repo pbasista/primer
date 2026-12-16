@@ -1,0 +1,28 @@
+# The network boot of a virtual machine against this checkout, in a
+# privileged Docker container: ProxyDHCP, TFTP, iPXE and HTTP up to the boot
+# decision, and the warnings about blocked ports (tools/netboot_test.py).
+# It needs Docker and a virtual machine, so it runs only when started by
+# hand: Actions > Netboot > Run workflow, or `gh workflow run netboot.yml`.
+name: Netboot
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: "Scenarios to play, separated by spaces (empty: all)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  netboot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # An input is text from whoever starts the run; it reaches the shell
+      # only as an environment variable, split into words there.
+      - run: tools/netboot_test.py $SCENARIOS
+        env:
+          SCENARIOS: ${{ inputs.scenarios }}
